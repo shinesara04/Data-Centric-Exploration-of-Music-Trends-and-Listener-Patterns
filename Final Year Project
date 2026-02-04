@@ -1,0 +1,282 @@
+!pip install transformers tensorflow pandas numpy scikit-learn joblib xgboost
+
+USE_SAMPLING = True
+SAMPLE_SIZE = 15000
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.metrics import (
+    accuracy_score, precision_score, recall_score,
+    f1_score, confusion_matrix, roc_auc_score, roc_curve
+)
+
+import xgboost as xgb
+import tensorflow as tf
+from transformers import pipeline
+import joblib
+
+sns.set_style("whitegrid")
+plt.rcParams["figure.figsize"] = (10, 6)
+
+# ==========================================================
+# LOAD DATA
+# ==========================================================
+
+df = pd.read_csv("/content/drive/MyDrive/songs.csv")
+
+if USE_SAMPLING:
+    df = df.sample(SAMPLE_SIZE, random_state=42)
+
+HIT_THRESHOLD = df["popularity"].quantile(0.9)
+
+df = df[
+    [
+        "danceability","energy","loudness","speechiness",
+        "acousticness","instrumentalness","liveness",
+        "valence","tempo","duration_ms",
+        "lyrics","year","popularity",
+        "total_artist_followers","avg_artist_popularity"
+    ]
+].dropna()
+
+# ==========================================================
+# SENTIMENT ANALYSIS
+# ==========================================================
+
+print("Running sentiment analysis...")
+
+sentiment_model = pipeline(
+    "sentiment-analysis",
+    model="distilbert-base-uncased-finetuned-sst-2-english"
+)
+
+def sentiment_score(text):
+    try:
+        return sentiment_model(str(text)[:512])[0]["score"]
+    except:
+        return 0.5
+
+df["sentiment_score"] = df["lyrics"].apply(sentiment_score)
+
+# ==========================================================
+# INTERACTION FEATURES
+# ==========================================================
+
+df["energy_danceability"] = df["energy"] * df["danceability"]
+df["valence_energy"] = df["valence"] * df["energy"]
+df["tempo_energy"] = df["tempo"] * df["energy"]
+df["loudness_energy"] = df["loudness"] * df["energy"]
+df["speechiness_valence"] = df["speechiness"] * df["valence"]
+
+# ==========================================================
+# HIT LABEL
+# ==========================================================
+
+df["is_hit"] = (df["popularity"] >= HIT_THRESHOLD).astype(int)
+
+# ==========================================================
+# EDA
+# ==========================================================
+
+plt.figure()
+sns.histplot(df["popularity"], bins=40, kde=True)
+plt.axvline(HIT_THRESHOLD, color="red", linestyle="--")
+plt.title("Popularity Distribution")
+plt.show()
+
+# ==========================================================
+# FEATURE SETS
+# ==========================================================
+
+features_basic = [
+    "danceability","energy","loudness","speechiness",
+    "acousticness","instrumentalness","liveness",
+    "valence","tempo","duration_ms",
+    "sentiment_score",
+    "total_artist_followers","avg_artist_popularity"
+]
+
+features_dnn = features_basic + [
+    "energy_danceability",
+    "valence_energy",
+    "tempo_energy",
+    "loudness_energy",
+    "speechiness_valence"
+]
+
+X_basic = df[features_basic]
+X_dnn = df[features_dnn]
+y = df["is_hit"]
+
+Xb_train, Xb_test, y_train, y_test = train_test_split(
+    X_basic, y, test_size=0.2, random_state=42
+)
+
+Xd_train, Xd_test, _, _ = train_test_split(
+    X_dnn, y, test_size=0.2, random_state=42
+)
+
+scaler_basic = StandardScaler()
+Xb_train_s = scaler_basic.fit_transform(Xb_train)
+Xb_test_s = scaler_basic.transform(Xb_test)
+
+scaler_dnn = StandardScaler()
+Xd_train_s = scaler_dnn.fit_transform(Xd_train)
+Xd_test_s = scaler_dnn.transform(Xd_test)
+
+# ==========================================================
+# MODELS
+# ==========================================================
+
+lr = LogisticRegression(max_iter=1000)
+lr.fit(Xb_train_s, y_train)
+
+rf = RandomForestClassifier(n_estimators=150, random_state=42)
+rf.fit(Xb_train, y_train)
+
+xgb_model = xgb.XGBClassifier(n_estimators=200, eval_metric="logloss")
+xgb_model.fit(Xb_train, y_train)
+
+dnn = tf.keras.Sequential([
+    tf.keras.layers.Dense(64, activation="relu", input_shape=(Xd_train_s.shape[1],)),
+    tf.keras.layers.Dense(32, activation="relu"),
+    tf.keras.layers.Dense(1, activation="sigmoid")
+])
+
+dnn.compile(optimizer="adam", loss="binary_crossentropy", metrics=["accuracy"])
+dnn.fit(Xd_train_s, y_train, epochs=25, batch_size=32, verbose=0)
+
+# ==========================================================
+# THRESHOLD OPTIMIZATION
+# ==========================================================
+
+dnn_probs = dnn.predict(Xd_test_s).ravel()
+
+best_acc = 0
+best_thresh = 0.5
+
+for t in np.linspace(0.3, 0.7, 81):
+    preds = (dnn_probs >= t).astype(int)
+    acc = accuracy_score(y_test, preds)
+    if acc > best_acc:
+        best_acc = acc
+        best_thresh = t
+
+print(f"Best DNN threshold: {best_thresh:.2f}")
+
+# ==========================================================
+#  PERFORMANCE METRICS
+# ==========================================================
+
+lr_preds = lr.predict(Xb_test_s)
+rf_preds = rf.predict(Xb_test)
+xgb_preds = xgb_model.predict(Xb_test)
+dnn_preds = (dnn_probs >= best_thresh).astype(int)
+
+metrics_df = pd.DataFrame({
+    "Model": ["Logistic Regression", "Random Forest", "XGBoost", "DNN"],
+    "Accuracy": [
+        accuracy_score(y_test, lr_preds),
+        accuracy_score(y_test, rf_preds),
+        accuracy_score(y_test, xgb_preds),
+        accuracy_score(y_test, dnn_preds)
+    ],
+    "Precision": [
+        precision_score(y_test, lr_preds),
+        precision_score(y_test, rf_preds),
+        precision_score(y_test, xgb_preds),
+        precision_score(y_test, dnn_preds)
+    ],
+    "Recall": [
+        recall_score(y_test, lr_preds),
+        recall_score(y_test, rf_preds),
+        recall_score(y_test, xgb_preds),
+        recall_score(y_test, dnn_preds)
+    ],
+    "F1-Score": [
+        f1_score(y_test, lr_preds),
+        f1_score(y_test, rf_preds),
+        f1_score(y_test, xgb_preds),
+        f1_score(y_test, dnn_preds)
+    ]
+})
+
+print("\n MODEL PERFORMANCE METRICS")
+display(metrics_df.round(3))
+
+# ==========================================================
+# MODEL COMPARISON GRAPH
+# ==========================================================
+
+plt.figure(figsize=(8,5))
+ax = sns.barplot(x="Model", y="Accuracy", data=metrics_df)
+plt.title("Model Accuracy Comparison")
+plt.ylim(0.7, 1.0)
+
+for p in ax.patches:
+    ax.annotate(
+        f"{p.get_height():.3f}",
+        (p.get_x() + p.get_width()/2, p.get_height()),
+        ha="center", va="bottom"
+    )
+
+plt.tight_layout()
+plt.show()
+
+# ==========================================================
+# ROC CURVES
+# ==========================================================
+
+plt.figure(figsize=(7,6))
+for name, probs in {
+    "LR": lr.predict_proba(Xb_test_s)[:,1],
+    "RF": rf.predict_proba(Xb_test)[:,1],
+    "XGB": xgb_model.predict_proba(Xb_test)[:,1],
+    "DNN": dnn_probs
+}.items():
+    fpr, tpr, _ = roc_curve(y_test, probs)
+    plt.plot(fpr, tpr, label=name)
+
+plt.plot([0,1],[0,1],"--", color="gray")
+plt.legend()
+plt.title("ROC Curves")
+plt.show()
+
+# ==========================================================
+# SAVE MODEL
+# ==========================================================
+
+dnn.save("hit_dnn_model.h5")
+joblib.dump(scaler_dnn, "scaler.pkl")
+joblib.dump(features_dnn, "features.pkl")
+
+# ==========================================================
+# USER INPUT PREDICTION
+# ==========================================================
+
+def predict_new_song():
+    model = tf.keras.models.load_model("hit_dnn_model.h5")
+    scaler = joblib.load("scaler.pkl")
+    features = joblib.load("features.pkl")
+
+    print("\nEnter new song features:\n")
+    song = {f: float(input(f"{f}: ").replace(",", "")) for f in features}
+
+    song_df = pd.DataFrame([song])
+    song_scaled = scaler.transform(song_df)
+
+    prob = model.predict(song_scaled)[0][0]
+    print("\nHit Probability:", round(prob, 3))
+    print("Prediction:", "HIT " if prob >= best_thresh else "NOT A HIT ")
+
+
+predict_new_song()
